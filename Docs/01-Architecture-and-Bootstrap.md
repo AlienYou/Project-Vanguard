@@ -1,13 +1,13 @@
 # Project Vanguard — 第一阶段：客户端基础架构与启动系统
 
-- 版本：v0.1
+- 版本：v0.2
 - 状态：Draft（待评审、未运行验证）
 - 建议仓库路径：`Docs/01-Architecture-and-Bootstrap.md`
 - 目标：为移动端第三人称 ARPG 建立可演进的客户端基础架构。
 
 ## 1. 范围与约束
 
-本阶段建立程序集边界、启动入口、初始化流水线、业务入口契约及异步生命周期规则。暂不接入实际 HybridCLR、AssetBundle、网络同步、完整 DI 容器和渲染扩展。Unity 6 + URP 为规划基线，实际版本兼容性在接入时验证。
+本阶段建立程序集边界、启动入口、初始化流水线、业务入口契约及异步生命周期规则。暂不接入实际 HybridCLR、AssetBundle、网络同步、完整 DI 容器和渲染扩展。引擎版本锁定为 Unity 2022.3.51f1c1（中国版），URP 14.x 为规划基线，具体包版本以实际工程锁文件为准。HybridCLR 及 IL2CPP 构建兼容性在接入时针对该精确版本验证。
 
 ## 2. 架构评审与决策（ADR-0001）
 
@@ -263,5 +263,11 @@ sequenceDiagram
 性能要求：启动阶段记录每个步骤耗时、失败原因与总耗时，先建立设备基线，不虚构具体性能指标。后续增加超时、重试、进度、版本更新与内存峰值监控。
 
 ## 8. 当前限制与后续演进
+
+### v0.2 引擎基线调整
+
+按项目要求由 Unity 6 调整为 `2022.3.51f1c1`。程序集划分、Task 启动流水线、IGameEntry 与生命周期管理原则保持不变，仍须实际编译验证。渲染阶段改用 URP 14.x 对应的 ScriptableRendererFeature、ScriptableRenderPass、RTHandle 与 Blitter 等接口；Unity 6 URP 17 的 RecordRenderGraph 等接口不作为本工程实现依赖。Render Graph 生命周期和资源复用原理仍作为分析参考。创建工程时由实际 Editor 生成 ProjectVersion.txt 并提交 Packages 版本锁文件，不臆造编辑器 revision。参考：[Unity 2022.3 手册](https://docs.unity3d.com/2022.3/Documentation/Manual/index.html)、[URP 17 升级说明](https://docs.unity3d.com/6000.0/Documentation/Manual/urp/upgrade-guide-unity-6.html)。
+
+
 
 本文件是第一阶段设计草案，不是已验证的 Unity 工程。示例流水线使用 Task、串行初始化、显式顺序；不保证进程退出时完成异步清理，不支持重入或自动重启。实际 MonoBehaviour、程序集配置、模拟 loader 和测试代码待实现。下一阶段优先完善资源租约、共享加载、取消竞争与资源所有权，再接入热更新真实加载器。
