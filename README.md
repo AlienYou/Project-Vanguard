@@ -4,7 +4,7 @@
 
 ## Design documents
 
-- [第一阶段：客户端基础架构与启动系统](Docs/01-Architecture-and-Bootstrap.md) — v0.2 / Draft
+- [第一阶段：客户端基础架构与启动系统](Docs/01-Architecture-and-Bootstrap.md) — v0.3 / Draft（阶段 1.1 实现规格已补齐）
 - [研发协作与同步规范](AGENTS.md)
 
 ## Roadmap
