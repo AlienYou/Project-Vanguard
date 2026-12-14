@@ -11,6 +11,10 @@
 
 ## 工程约束
 
+- 引擎版本固定为 `2022.3.51f1c1`（中国版），不得自行升级或改用 Unity 6 / 国际版。创建工程时提交编辑器生成的 `ProjectSettings/ProjectVersion.txt` 与 Packages 版本锁文件，不手工伪造 revision。
+- URP 以 14.x 为规划基线，具体版本以实际工程锁文件为准。自定义渲染优先采用 ScriptableRendererFeature、ScriptableRenderPass、RTHandle 与对应版本的 Blitter API；不得直接使用 Unity 6 / URP 17 的 RecordRenderGraph、TextureHandle 等新接口作为 URP 扩展实现。Render Graph 原理仍可用于分析和未来演进。
+- HybridCLR 必须针对该精确中国版 Editor、IL2CPP 工具链及目标平台完成兼容验证后锁定版本；不默认国际版同号构建产物可混用。
+
 - Framework 不反向依赖具体游戏业务；AOT 不编译引用 Hotfix；跨域使用稳定契约。
 - 资源所有权明确，取消等待与取消共享底层加载分离；异步完成后检查业务生命周期。
 - 先满足当前阶段需求，不提前引入未经讨论的大型框架。所有第三方版本在接入时检查兼容性。
