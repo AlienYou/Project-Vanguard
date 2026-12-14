@@ -1,16 +1,17 @@
 # Project Vanguard — 资源管理系统设计
 
-- 版本：v0.1
-- 状态：Draft（阶段 2.1 详细设计；未经 Unity 编译及运行验证）
+- 版本：v0.2
+- 状态：Draft（阶段 2.1–2.2 详细设计；未经 Unity 编译及运行验证）
 - 引擎：Unity 2022.3.51f1c1；URP 14.x 规划基线
 - 上游：[基础架构与启动系统](01-Architecture-and-Bootstrap.md) 第 5 节
 - 决策：ADR-0002（提案）：共享底层操作及资源记录，独立租约；保留用户方案 C 的统一计数思想，修正对外共享可释放对象的风险。
+- ADR-0003（提案）：场景复用 + 池级聚合持有 + 独立实例租约，统一销毁完成屏障。
 
 ## 1. 目标、非目标与交付顺序
 
 同一规范化资源 key 在一个资源版本和一个服务会话内最多存在一个底层加载操作或一个有效资源记录；每次成功 Acquire 拥有独立可释放的 lease。支持并发业务请求（主线程交错）、取消等待、失败后重试、资源回收、诊断与有序关闭。
 
-阶段 2.1 先完成 FakeProvider + 主线程调度 + EditMode/PlayMode 测试，建立资源生命周期；2.2 接入 AssetBundle 和依赖图；2.3 引入加载优先级、并发限制与取消策略；2.4 引入 LRU/TTL、动态预算、场景作用域和压力实验。实际工程先完成阶段 1.1 验收，资源设计可并行，不能将未运行结果标记 Verified。首版不实现下载、热更新、自动重试、完整缓存算法、并行线程安全调用或跨版本共享；不接入第三方框架。
+阶段 2.1 先完成 FakeProvider + 主线程调度 + EditMode/PlayMode 测试，建立资源生命周期；2.2 接入 AssetBundle、依赖图、实例和池级生命周期；2.3 引入加载优先级、并发限制与取消策略；2.4 引入 LRU/TTL、动态预算、完整场景切换和压力实验。实际工程先完成阶段 1.1 验收，资源设计可并行，不能将未运行结果标记 Verified。首版不实现下载、热更新、自动重试、完整缓存算法、并行线程安全调用或跨版本共享；不接入第三方框架。
 
 ## 2. 架构与依赖
 
@@ -209,34 +210,232 @@ EvaluateEviction(entry):
 
 ProviderResult owns backend pin; provider contract must release partial state on load error, never return null for success, no unobserved exceptions. FakeProvider supports synchronous completion/throw, manually gated asynchronous completion, fault/null/wrong type; result validation before grants, invalid result follows failure branch. For 2.1 provider Release synchronous, expected nonthrowing; injected release failure quarantines and blocks same-key load, reports shutdown failure; no blind retries/double release. Future asynchronous eviction uses Evicting state to serialize new acquisition until release outcome. Completion events from stale/duplicate operations must not release already-transferred result twice; if future version allows detached operations, track each operation's own ownership and dispose exactly once. 2.1 never replaces a Loading entry before terminal and each provider operation has one completion event.
 
-## 6. 业务生命周期与实例
+## 6. 业务作用域、实例和对象池（阶段 2.2）
+
+### 6.1 ADR-0003（提案）：C+D 混合所有权
+
+用户选择 D：场景统一持有常用资源，避免重复加载；池独立管理空闲实例；内存紧张时裁剪空闲实例；Destroy 后再释放。采纳场景复用策略，但必须以真实生命周期约束最后一个 pin。场景持有、池持有、单实例持有是不同的所有权；不要求每个对象都增加全局资产引用计数，但每个活着的依赖者必须被至少一个有效 owner 覆盖。
+
+- SceneResourceScope：场景常用资产每个规范 key 一份 lease；临时资产可有短作用域；不同场景各自 Acquire，不能共用同一个可 Dispose 的 lease。跨场景池不得借用旧场景唯一 lease。场景预加载并发合并由 ResourceService 或 scope 自身完成；scope 不能把一个独立 lease 交给多个可释放的业务。
+- InstanceLease：非池化且生命周期独立的实例独占 prefab lease；销毁请求幂等，实际销毁确认后释放。动态挂载装备、替换材质/纹理、运行时生成资源须分别追踪对应 owner；仅持有基础 prefab 不覆盖后续引入的外部资产。
+- PrefabPool：每个池/规范 prefab key 聚合持有一份独立 lease（也可持有若干动态依赖 lease）；所有 checked-out、idle、pending-destroy 实例均被覆盖；借出/归还只改变池内计数，不改变资产 LeaseCount。池仍持有 lease 时，即使零实例也可根据保温策略留存；关闭或完全裁剪且无再使用计划才释放。
+- 不支持任意裸对象脱离池生命周期；如需转移到其他 owner，先取得独立资源所有权、原子登记新 owner，再注销旧 owner（本阶段禁止转移，跨场景常驻池直接由应用 scope 所有）。
+- 同一个 PrefabEntry 可以同时被场景、池、非池化实例持有，均为有效独立 lease；不复制 Unity asset，不因此增加 bundle owner token（每个 AssetEntry 一个 token）。
+
+```mermaid
+flowchart TD
+    S[SceneResourceScope] -->|Lease 1| E[PrefabEntry]
+    P[PrefabPool] -->|Lease 2| E
+    I[独立 InstanceLease] -->|Lease 3| E
+    P --> A[Checked-out]
+    P --> B[Idle]
+    P --> C[PendingDestroy]
+    E -->|One BundleLease| R[Root bundle + dependency closure]
+```
+
+### 6.2 生命周期和关闭顺序
+
+业务使用方先检查 token/generation，再 Adopt；成功才转移 lease，否则 finally 释放：
 
 ```csharp
-// Game.Hotfix：调用范例；所有调用位于 Unity 主线程。
 IResourceLease<GameObject> lease = null;
 try
 {
     lease = await resources.AcquireAsync<GameObject>("weapon/001", token);
     if (token.IsCancellationRequested || generation != currentGeneration)
         return;
-    scope.Adopt(lease); // 成功转移；失败则未转移，调用方仍负责 Dispose
+    scope.Adopt(lease);
     lease = null;
 }
-finally
+finally { lease?.Dispose(); }
+```
+
+池状态 Open -> Closing -> Closed（错误可诊断）；实例状态 CheckedOut <-> Idle -> PendingDestroy -> Destroyed，CheckedOut 也可以直接进入 PendingDestroy。归还时验证 poolId/instanceId/checkoutGeneration（防止迟到归还和重复归还）；不能对 pending 实例重新 Rent。PendingDestroy 仍占用资源 pin，池内 LiveCount=CheckedOut+Idle+PendingDestroy（另有 CreatingCount，防 Instantiate 同步回调重入）。创建前保证池 lease 有效并登记 CreatingCount，Instantiate 期间拒绝重入修改池；失败清理已创建对象，保留 lease 至销毁确认。SetActive 等 Unity 调用会触发业务回调，先提交内部状态，再执行外部调用；回调不能同步重入 Rent/Return/Close，统一投递命令到主线程驱动器。外部销毁由 registry 在后续 Tick 检测并修正；引用缓存不能绕过 registry。
+
+正常场景退出：标记 closing/递增 generation -> 停止新 Spawn/Rent、取消等待、停止 gameplay -> 关闭场景所属池，销毁/等待所有实例（含借出对象；正常先回收，退出允许明确撤销借用） -> 卸载 Unity 场景并等待 AsyncOperation 完成（若依赖场景卸载完成销毁，则先发起卸载，后等待 registry 归零，禁止互相等待） -> 确认 tracked GameObject 已销毁、动态依赖已释放 -> 释放场景 lease -> 资源系统按策略回收。场景卸载不等于常驻或移出场景的实例销毁；应用级池独立管理。资源/销毁驱动器必须挂在应用级持久对象上，在退出过程中仍 Tick。取消关闭等待不代表可以放弃保护；超时报告诊断并保留 pin，不强制卸载。
+
+### 6.3 Destroy 安全确认与 InstanceLease 参考代码
+
+Unity 2022.3 Destroy 默认延迟到当前 Update 循环之后、渲染前执行；不能用固定 0.1 秒等经验值来判定完成。OnDestroy 只作为通知，不作为唯一释放条件：从未激活的对象可能没有 OnDestroy，回调也可能发生在其他组件清理之前。用应用级 registry 在后续主线程 Tick 观察 UnityEngine.Object 的重载 == null（不是 ReferenceEquals，也不是 ?.），确认根对象已销毁。保持子对象不脱离受管根，若允许脱离必须单独登记与 pin；销毁后移出的 VFX 等属于独立 owner。这个确认是 Unity 对象生命周期屏障，不等价于显存已立即归还或 GPU fence。
+
+```csharp
+// Game.Framework；参考核心类型，由应用级 registry 驱动；非独立完整实现。
+internal sealed class InstanceLease : IDisposable
 {
-    lease?.Dispose();
+    private GameObject _instance;
+    private IResourceLease<GameObject> _prefab;
+    private bool _destroyRequested;
+    private int _requestedFrame;
+    public bool IsReleased => _prefab == null;
+
+    // 构造前 Acquire；Instantiate 成功后立即登记 registry；
+    // 失败时由工厂回收，若已有对象则进入同一销毁队列。
+    internal InstanceLease(GameObject instance, IResourceLease<GameObject> prefab)
+    {
+        _instance = instance;
+        _prefab = prefab;
+    }
+
+    public void Dispose()
+    {
+        // 仅主线程；这里 Dispose 表示请求销毁，而不是立即释放 prefab。
+        if (_destroyRequested || IsReleased) return;
+        _destroyRequested = true;
+        _requestedFrame = Time.frameCount;
+        if (_instance != null) UnityEngine.Object.Destroy(_instance);
+    }
+
+    internal void Tick()
+    {
+        if (IsReleased) return;
+        // 兼容外部 Destroy / Scene unload，采用保守的下一帧确认。
+        if (!_destroyRequested && _instance == null)
+        {
+            _destroyRequested = true;
+            _requestedFrame = Time.frameCount;
+        }
+        if (!_destroyRequested || Time.frameCount == _requestedFrame) return;
+        if (_instance != null) return;
+        var lease = _prefab;
+        _prefab = null;
+        _instance = null;
+        lease.Dispose();
+    }
 }
 ```
 
-ResourceScope 在业务退出时先标记 closing/增加 generation、取消等待，再销毁实例和释放租约；Adopt 拒绝已关闭的 scope；任何跨 await 的旧结果均不可提交。业务调用要捕获 OperationCanceledException，并根据实际异常决定是否重试；底层不感知副本状态。Prefab 资产与 Instantiate 生成的实例是不同生命周期：实例仍可能使用材质、纹理、网格。实例系统必须持有独立的 prefab lease，直到真实销毁完成（Destroy 延迟，不能仅调用 Destroy 就在同一时刻释放可能触发 Bundle.Unload(true) 的最后租约）；池中 inactive 实例也需 pin。首版用纯资产租约测试；实例 scope 与销毁确认在 2.2/2.4 实现，不能假定已实现。
+registry 持有 InstanceLease 直到 IsReleased；Dispose 后禁止使用实例；公开业务接口应有 guarded Instance getter 与 DestroyAsync/Completion，调用方可 await 实际释放，不能把 IDisposable 返回理解为同步销毁。Tick 断言主线程，场景退出期间保持驱动；释放失败交资源系统隔离记录。池化实例不使用每个实例一份 prefab lease：使用同样的销毁确认 registry，但完成时只减少 PendingDestroy，池 lease 在 CreatingCount=0 且 LiveCount=0 且关闭/淘汰时释放。不能单凭一帧已过或 OnDestroy 就释放；也不能因取消而丢弃 registry。
 
-## 7. AssetBundle 设计（2.2 预留）
+### 6.4 对象池与内存压力
 
-AssetEntry 持有一个 BundleLease 或等价 ProviderResult；多个业务租约共享该 pin。一个 bundle 内多个 AssetEntry 可分别 pin。BundleManager 加载根 bundle 及 manifest 依赖，依赖必须在 LoadAsset 前就绪；使用规范化且去重的传递依赖闭包，每次根 bundle owner token pin 闭包中每个 bundle 一次，逆拓扑释放（依赖者先、依赖后）；同一个 token 不因菱形依赖重复 pin。闭包规则与未来直接边计数方案互斥，不能混用；此方案的 BundleOwnerCount/DependencyCount 按 token 角色分别记账。校验 manifest 缺失/环路，失败回滚已获 token；底层 bundle 加载也需独立 in-flight 合并与 waiter 管理。正在加载的 asset/bundle 具有 pin，不能被回收。
+100 个实例（10 checked-out、90 idle），先按空闲时长/容量/重建成本裁剪 idle，不销毁活跃对象。分帧销毁（预算待测）、低水位保留/高水位裁剪与滞回；90 个销毁后待确认，仍是 live=100，确认后 live=10。池仍有活跃对象，prefab lease 不释放；实例内存可降低，共享 mesh/texture/clip 仍驻留。场景 scope 若持有同一 prefab，即使池全部销毁也无法因此卸载 bundle。将场景资源分必驻/可回收/临时，按需释放可回收的场景 lease，不强制清除有效 owner。池中实例 Reset 需清理事件、异步任务、动态材质、装备、状态，动态资源的释放应基于实际解除引用和各自销毁确认。运行时材质实例等由创建者显式销毁；只销毁 GameObject 不保证所有自建资源自动清理。真实内存收益通过 Memory Profiler 验证，不承诺 RSS 或 GPU 显存立即下降。
 
-Unity AssetBundleRequest 没有通用取消加载接口；取消等待与真实结束分开。Bundle.Unload(false) 释放 bundle 容器相关内容而保留已加载对象，之后重新加载可能造成重复对象；Unload(true) 会销毁加载对象，必须确保无活跃依赖及实例/租约。项目初始策略：不将 Unload(false) 当作常规资产回收；仅当整个 bundle 的所有 owner/dependency/loading/instance pin 都清零才允许受控 Unload(true)。AssetEntry eviction 只是放弃框架引用及 bundle token，不保证单个 asset native memory 或 RSS 立即下降。实际内存以真机 Memory Profiler/Profiler 测量。Resources.UnloadUnusedAssets 不作为每次 Release 的默认行为。
+## 7. AssetBundle 依赖系统（阶段 2.2）
 
-参考：[Unity 2022.3 AssetBundle 本机使用](https://docs.unity3d.com/cn/2022.3/Manual/AssetBundles-Native.html)、[AssetBundle 故障排除](https://docs.unity3d.com/cn/2022.3/Manual/AssetBundles-Troubleshooting.html)。
+### 7.1 身份、图与所有权
+
+BundleKey=(CatalogGeneration, canonicalBundleName)，catalog 绑定平台、内容 hash/文件路径/CRC 与 manifest。版本并存需要实际引擎支持验证：不能仅靠字典 key 区分就假定两个同内部名称 bundle 可以同时加载。2.2 固定一个 catalog generation，不支持热切换。使用 AssetBundleManifest.GetDirectDependencies 构建图，DFS 三色标记校验环路、缺失依赖，生成去重的依赖优先拓扑顺序；GetAllDependencies 可辅助核对闭包，但不假设它提供所需的稳定拓扑顺序。Manifest 数据预解析后由 catalog 保存。构建时公共资源显式分包，避免相同隐式依赖被打入多个 bundle。
+
+```mermaid
+flowchart TD
+    R[Monster.bundle] --> M[Material.bundle]
+    R --> F[FX.bundle]
+    M --> T[Texture.bundle]
+    F --> T
+```
+
+沿用 2.1 的闭包 token 方案：每次 BundleLease 代表一个根 owner（例如一个 AssetEntry），其去重闭包为 [Texture, Material, FX, Monster]，每个节点 pin 一次。根节点 OwnerCount+1，其他 DependencyCount+1；另一个根 owner 使用 Texture 则其 DependencyCount 再加一。不是按边重复加，也不是按业务 LeaseCount 加。记录 tokenId、root、不可变 topo、已保留节点；每个 token Dispose 幂等。Release 逆拓扑 [Monster, FX, Material, Texture]。AssetEntry 在整个 LoadAssetAsync 和资源存活期持有 BundleLease（缓存的 AssetEntry 也持有），实际实例通过 prefab lease 间接 pin；无需额外重复加 bundle instance count。
+
+BundleEntry = key, entryId, state(Loading/Ready/Unloading/Faulted/Quarantined), AssetBundle, shared Task, OwnerCount, DependencyCount, operation pin, error. PendingReservation 也计入 owner/dependency（Bundle 事务 pin 与业务 asset waiter 不同层），同一个 token 按唯一 ID 注册。所有账本/Unity API 主线程。先在无 await、无外部调用的事务中预留整个闭包，然后逐个依赖优先加载；保证等待某个节点时其他闭包节点不会被并发回收。每节点 EnsureLoadedAsync 先发布共享任务及状态再启动底层，Ready 立即返回，Loading 加入同一任务；加载失败只在旧 reservation 全归零且无操作时允许删除/重试，不覆盖在用记录。底层完成进入 mailbox。每次根事务失败/取消须逆序回滚预留（如果加载尚未结束，必须等待该次实际 backend 终态，不能先释放其依赖）。阶段 2.2 不将调用方 token 传给共享 backend；ResourceService 的 waiter cancellation 保持 2.1 语义。
+
+### 7.2 BundleManager 算法与实现规格
+
+```csharp
+// 核心接口示意，实际类型位于 Game.Framework。
+internal interface IBundleManager
+{
+    Task<BundleLease> AcquireAsync(BundleKey root);
+}
+internal sealed class BundleLease : IDisposable
+{
+    private BundleManager _owner;
+    internal readonly BundleReservation Reservation;
+    internal BundleLease(BundleManager owner, BundleReservation reservation)
+    {
+        _owner = owner;
+        Reservation = reservation;
+    }
+    internal AssetBundle Bundle
+    {
+        get
+        {
+            var owner = _owner ?? throw new ObjectDisposedException(nameof(BundleLease));
+            owner.AssertMainThread();
+            return owner.GetReadyRoot(Reservation);
+        }
+    }
+    public void Dispose()
+    {
+        var owner = _owner;
+        if (owner == null) return;
+        owner.AssertMainThread();
+        _owner = null;
+        owner.ReleaseReservation(Reservation);
+    }
+}
+```
+
+```text
+AcquireAsync(root):                    // main-thread; internal provider only
+  reject closing, missing graph, quarantined/unloading nodes
+  topo = catalog.GetValidatedClosure(root)
+  reservation = ReserveAllAtomically(topo, root, uniqueTokenId)
+  // reserve validates all entries first; rollback partial reservation if fails
+  try:
+      for key in topo:                // dependencies before dependents
+          await EnsureLoadedAsync(reservation.EntryFor(key))
+      return new BundleLease(this, reservation)
+  catch:
+      ReleaseReservation(reservation) // ensure own awaited backend terminal
+      throw                           // preserve primary + cleanup diagnostics
+
+EnsureLoadedAsync(entry):
+  Ready => completed task
+  Loading => existing task
+  Faulted/Quarantined/Unloading => reject
+  Empty => publish Loading + shared TCS + operation pin before backend invocation
+           invoke LoadFromFileAsync using verified local file path/CRC
+           observe completion exactly once, post to main thread
+           validate non-null Unity bundle, commit Ready or Faulted, clear operation pin
+           publish terminal task; schedule eligible orphan cleanup
+  // no new load until old operation/eviction terminal
+
+ReleaseReservation(token):
+  mark token released once; decrement all its reservations, assert non-negative
+  queue retirement scan in reverse dependency order
+  // scan after state commit; no Unity unload under bookkeeping lock
+  // zero owner AND zero dependency AND no operation is necessary, not sufficient:
+  // no still-loaded or unloading reverse dependent, including quarantined ones.
+  // keep structural dependency guard by scanning reverse direct graph recursively
+  // (direct dependents must be terminal unloaded/no loaded native handle).
+  // if unloading a parent fails, quarantine it and protect entire dependency closure;
+  // continue unrelated retirements, never blindly retry or unload dependencies.
+  // after a parent successfully unloads, reevaluate its dependencies.
+```
+
+Use synchronous Unload(true) initially in an explicit main-thread retirement queue, preferably during safe transition or bounded number of operations per frame (single unload may still spike); if new Acquire arrives before scan, a Ready node with zero counts can be re-reserved, avoiding churn. Once Unloading begins, reject same-key acquisition (retryable) until terminal. A node blocked by reverse dependents cannot be unloaded even if counters zero; log invariant violations and quarantines. Faulted entries with no native handle and no pending operation/reservation may be removed. For quarantine retain identity/native handle when known; block affected root requests and record closure; do not assume retry safe. If a dependency itself is quarantined, keep dependents' existing pins, reject new acquire involving it. No asynchronous unload in first implementation; future UnloadAsync requires retaining structural guards until AsyncOperation completion and serializing reacquire.
+
+### 7.3 AssetBundleProvider 连接资源系统
+
+```csharp
+// 参考流程：catalog.Resolve 验证 asset path/type，AwaitUnityAsync 在主线程完成。
+// ProviderResult 接收 BundleLease.Dispose 作为唯一底层释放动作。
+async Task<ProviderResult> LoadAsync(ResourceKey key)
+{
+    var info = _catalog.Resolve(key);
+    BundleLease lease = null;
+    try
+    {
+        lease = await _bundles.AcquireAsync(info.BundleKey);
+        var req = lease.Bundle.LoadAssetAsync(info.AssetPath, info.UnityType);
+        await AwaitUnityAsync(req);
+        if (req.asset == null)
+            throw new InvalidOperationException("Asset missing: " + key);
+        var result = new ProviderResult(req.asset, lease.Dispose);
+        lease = null; // ownership transferred only after constructor success
+        return result;
+    }
+    finally { lease?.Dispose(); }
+}
+```
+
+ProviderResult 实现为一次性释放凭证，release 不直接 Destroy(asset)，只放弃 asset entry 的 bundle token；清空对 asset 的托管引用。若创建请求后适配器抛错，必须等待实际请求完成或保留 pin 并隔离，不能 finally 立即释放仍在使用的 bundle；AwaitUnityAsync 对已完成和事件订阅竞争都只完成一次，取消只在上层 waiter。阶段 2.2 可用 coroutine/poll/AsyncOperation.completed + TCS（Unity 2022.3 无需 Unity 6 API），不能用 Task.Run 调用 Unity API。真实 provider 采用本地文件，无远程下载；先由构建工具输出 manifest/CRC/catalog 并校验平台与文件存在。场景 bundle 单独的 SceneProvider/SceneLease 在后续场景切换实现，本阶段只加载 prefab/普通 asset，测试场景可以内置。
+
+### 7.4 Unload 边界及内存
+
+Unity AssetBundle.Unload(true) 会销毁从该 bundle 加载的资产，实例化 GameObject 不直接属于 bundle，但其所引用的 mesh/material/texture 可能失效；Unload(false) 保留已加载资产但脱离原 bundle，重新加载可能重复对象。因此 2.2 仅在所有所有权/依赖/操作/结构保护均解除时受控 Unload(true)。不将 Unload(false) 用作默认缓存回收，不在每次 Release 调用 Resources.UnloadUnusedAssets。一个 asset entry 清理不保证该资产物理内存立即下降；同 bundle 其他资产仍存活时整包无法回收。所有者释放只改变资格，具体卸载时间由 retirement queue/后续策略控制。
+
+官方参考（Unity 2022.3）：[Destroy](https://docs.unity3d.com/ja/2022.3/ScriptReference/Object.Destroy.html)、[OnDestroy](https://docs.unity3d.com/2022.3/Documentation/ScriptReference/MonoBehaviour.OnDestroy.html)、[AssetBundle 本机使用](https://docs.unity3d.com/cn/2022.3/Manual/AssetBundles-Native.html)、[GetDirectDependencies](https://docs.unity3d.com/2022.3/Documentation/ScriptReference/AssetBundleManifest.GetDirectDependencies.html)。
 
 ## 8. 缓存与关闭
 
@@ -266,10 +465,26 @@ ShutdownAsync：拒绝新 Acquire，取消全部 pending waiters，保持 mailbo
 | shutdown 有持有者/卡住后端 | 可诊断，不强制释放、不假报完成 |
 | provider release 抛出 | 隔离，拒绝同 key 继续加载，报告失败 |
 | bundle 菱形依赖/部分失败（2.2） | 同 token 去重；失败逆序回滚；共享依赖仍有效 |
-| prefab 实例和对象池（2.2/2.4） | 实例真实销毁前 pin 有效；池内实例不误释放 |
+| prefab 实例和对象池（2.2） | 实例真实销毁前 pin 有效；池内实例不误释放 |
+| 池 100 实例，10 借出、90 空闲 | 裁剪 90 个，销毁确认前 PendingDestroy=90；确认后 live=10；pool lease 保持 |
+| 从未激活对象 Destroy / 外部 Destroy | 不依赖 OnDestroy；registry 确认后释放一次 |
+| 同帧 Destroy 后请求卸载 | instance pin 保持，Unload 不发生 |
+| 场景退出且应用级池仍存活 | 释放 scene lease 不影响 pool lease |
+| 重复/迟到 Return、创建重入、关闭期间 Rent | 拒绝非法操作，不重复登记或释放 |
+| 两个根共享依赖、菱形闭包 | 每 token 对依赖只计一次；一个根释放后共享节点仍保持 |
+| Bundle 部分加载失败、同步完成、同 key 并发 | 回滚自己的 reservation；其他事务不受影响；后端加载合并 |
+| 父 bundle 卸载失败 | quarantine；即使零计数也不得卸载其依赖 |
+| 退役队列等待期间再次 Acquire | Ready 可重持有，退役检查重新评估；Unloading 不并行加载 |
+| 实际 bundle prefab 测试 | Instantiate 后释放临时 lease，池/实例 lease 保护 Mesh/Material；销毁确认且所有 scope 释放后方可卸载 |
 
-## 10. Codex 实现任务
+## 10. Codex 实现任务（2.1）
 
 在阶段 1.1 实际 Unity 工程与测试基础上创建 Assets/Game/Contracts/Resources/ 和 Assets/Game/Framework/Resources/；实现 ResourceKey/Catalog、ResourceService、ResourceEntry、InFlightRequest、Waiter、ResourceLease、IResourceProvider/FakeProvider、主线程 mailbox/driver 及最小 eviction policy；按现有 asmdef 依赖，不引用 Hotfix。Bootstrap 注册最小资源服务生命周期，保持 Tick 至安全关闭；测试中可注入手动 pump 与可控 provider。新增测试程序集下 ResourceServiceTests，覆盖第 9 节 2.1 项目。所有测试需实际运行后报告；编辑器不可用则 Not Run。阶段出口：代码、测试报告、状态账本诊断、设计偏差。禁止在本阶段直接接入 HybridCLR、YooAsset、下载器、大型 DI 或正式缓存/Bundle 后端。
 
 决策待用户确认：采用方案 B 的独立 lease、主线程 actor、2.1 零引用立即向 fake provider 回收；不声称当前设计已经实现。后续评审重点：Bundle 依赖 token 与资产租约不同粒度、实例生命周期、缓存及预算。
+
+## 11. Codex 实现任务（2.2）
+
+前置：阶段 1.1 与 2.1 的代码、测试验收。使用精确 Editor 2022.3.51f1c1。新增 Framework/Resources/Bundles 下 BundleKey、BundleCatalog、BundleDependencyGraph、BundleEntry、BundleReservation、BundleLease、BundleManager、AssetBundleProvider、UnityAsyncOperationAdapter；Framework/Resources/Instances 下 InstanceLease、InstanceRegistry、PrefabPool、销毁确认驱动；通用 ResourceScope 与业务 SceneResourceScope，明确应用级/场景级 owner。Editor 构建最小本地 bundle 测试夹具（两个根 + 菱形依赖，Prefab/Mesh/Material/Texture），不提交无关大型二进制资源；测试平台匹配。先 fake backend 单元测试图/计数/失败回滚，再 PlayMode 测试真实 Destroy、inactive、池化、场景退出、实际 bundle。必须记录真实测试、峰值与卸载耗时；未运行标 Not Run。不接入 CDN/热更/完整内存调度。第一版 retirement 每帧执行数量可配置，无实测时不宣称满足帧预算。后续 2.3 调度与 2.4 缓存/预算设计保持不变。
+
+本次新增决策为混合所有权、池级聚合 lease、应用级销毁确认 registry、闭包原子预留和逆拓扑受控退役；属于待评审设计，不代表代码已实现。当前未发现 ProjectSettings/ProjectVersion.txt；在实际工程及测试就绪前不标 Implemented/Verified。
