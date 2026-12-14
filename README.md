@@ -5,7 +5,7 @@
 ## Design documents
 
 - [第一阶段：客户端基础架构与启动系统](Docs/01-Architecture-and-Bootstrap.md) — v0.3 / Draft（阶段 1.1 实现规格已补齐）
-- [第二阶段：资源管理系统](Docs/03-ResourceSystem.md) — v0.1 / Draft（阶段 2.1 共享加载与独立租约设计；实现等待阶段 1.1 验收）
+- [第二阶段：资源管理系统](Docs/03-ResourceSystem.md) — v0.2 / Draft（阶段 2.1–2.2 共享加载、独立租约、Bundle 依赖与实例/池生命周期；实现待前置阶段验收）
 - [研发协作与同步规范](AGENTS.md)
 
 ## Roadmap
