@@ -4,7 +4,7 @@
 
 ## Design documents
 
-- [第一阶段：客户端基础架构与启动系统](Docs/01-Architecture-and-Bootstrap.md) — v0.1 / Draft
+- [第一阶段：客户端基础架构与启动系统](Docs/01-Architecture-and-Bootstrap.md) — v0.2 / Draft
 - [研发协作与同步规范](AGENTS.md)
 
 ## Roadmap
@@ -17,4 +17,4 @@
 6. 网络同步与预测
 7. 工程化、测试与验收
 
-当前仅有设计草案，尚未完成 Unity 工程实现和运行验证。技术基线暂定 Unity 6、URP、HybridCLR 与 AssetBundle，接入时确认具体版本。
+当前仅有设计草案，尚未完成 Unity 工程实现和运行验证。引擎版本锁定为 Unity 2022.3.51f1c1（中国版）。URP 以 14.x 为规划基线，具体补丁版本以工程实际安装及 Packages/packages-lock.json 为准；HybridCLR、AssetBundle 接入时验证兼容性。
