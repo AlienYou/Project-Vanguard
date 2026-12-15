@@ -1,18 +1,19 @@
 # Project Vanguard — 资源管理系统设计
 
-- 版本：v0.3
-- 状态：Draft（阶段 2.1–2.3 详细设计；未经 Unity 编译及运行验证）
+- 版本：v0.4
+- 状态：Draft（阶段 2.1–2.4 详细设计；未经 Unity 编译及运行验证）
 - 引擎：Unity 2022.3.51f1c1；URP 14.x 规划基线
 - 上游：[基础架构与启动系统](01-Architecture-and-Bootstrap.md) 第 5 节
 - 决策：ADR-0002（提案）：共享底层操作及资源记录，独立租约；保留用户方案 C 的统一计数思想，修正对外共享可释放对象的风险。
 - ADR-0003（提案）：场景复用 + 池级聚合持有 + 独立实例租约，统一销毁完成屏障。
 - ADR-0004（提案）：采用 D，需求驱动动态优先级、依赖继承、可控提交点分阶段限流、后台额度与内存准入；原生加载默认不抢占。
+- ADR-0005（提案）：零租约缓存 + Bundle 组边际收益 + 内存峰值准入 + 场景事务/补偿恢复 + 跨场景公共资源租约。
 
 ## 1. 目标、非目标与交付顺序
 
 同一规范化资源 key 在一个资源版本和一个服务会话内最多存在一个底层加载操作或一个有效资源记录；每次成功 Acquire 拥有独立可释放的 lease。支持并发业务请求（主线程交错）、取消等待、失败后重试、资源回收、诊断与有序关闭。
 
-阶段 2.1 先完成 FakeProvider + 主线程调度 + EditMode/PlayMode 测试，建立资源生命周期；2.2 接入 AssetBundle、依赖图、实例和池级生命周期；2.3 引入加载优先级、依赖继承、分阶段准入与场景预加载；2.4 引入 LRU/TTL、动态预算、完整场景切换和压力实验。实际工程先完成阶段 1.1 验收，资源设计可并行，不能将未运行结果标记 Verified。首版不实现下载、热更新、自动重试、完整缓存算法、并行线程安全调用或跨版本共享；不接入第三方框架。
+阶段 2.1 先完成 FakeProvider + 主线程调度 + EditMode/PlayMode 测试，建立资源生命周期；2.2 接入 AssetBundle、依赖图、实例和池级生命周期；2.3 引入加载优先级、依赖继承、分阶段准入与场景预加载；2.4 引入 LRU/TTL、动态预算、完整场景切换和压力实验。实际工程先完成阶段 1.1 验收，资源设计可并行，不能将未运行结果标记 Verified。2.1 首版不实现缓存算法；2.4 增加缓存和内存治理。整个第二阶段不实现远程下载、热更新、通用自动重试、并行线程安全调用或跨版本共享；不接入第三方框架。
 
 ## 2. 架构与依赖
 
@@ -39,7 +40,9 @@ flowchart TD
 | IResourceProvider、ProviderResult、FakeProvider | Game.Framework | 加载/释放底层所有权，FakeProvider 可控完成/失败 |
 | BundleManager / AssetBundleProvider | Game.Framework | 2.2，依赖计数与 AssetBundle API；2.3 接入调度 |
 | ResourceScheduler / DemandGraph / AdmissionPolicy | Game.Framework | 2.3，需求聚合、依赖传播、原生操作提交与预算 |
-| SceneLoadCoordinator / PreloadScope | Game.Hotfix（使用框架接口） | 2.3，场景需求分组、预加载租约、业务就绪门槛 |
+| SceneLoadCoordinator / PreloadScope | Game.Hotfix（使用框架接口） | 2.3，场景需求分组、预加载租约、业务就绪门槛；2.4 切场事务 |
+| ResourceCache / EvictionPlanner / MemoryBudget | Game.Framework | 2.4，闲置索引、边际回收收益、峰值预算及准入 |
+| SceneTransitionTransaction / TransitionScope | Game.Hotfix | 2.4，业务代号、共享租约、切场与服务端状态协调 |
 | ResourceScope | Game.Hotfix（或框架通用作用域） | 业务代号、取消、持有租约，退出后禁止提交旧结果 |
 | GameBootstrap | Game.Bootstrap | 组合根创建并注入服务，先业务 Stop 再资源 Shutdown |
 
@@ -442,7 +445,7 @@ Unity AssetBundle.Unload(true) 会销毁从该 bundle 加载的资产，实例�
 
 ## 8. 缓存与关闭
 
-2.1 默认策略：Ready + 零 lease + 零 waiter 时立即请求 ProviderResult 释放（FakeProvider 可计数验证）；Loading 无等待者时等结束后回收；不伪称已释放 Unity 原生内存。2.4 替换 IEvictionPolicy：零引用 entry 进入闲置缓存，按 TTL/LRU/频率、重载成本、bundle 共享关系与动态预算决策，非零引用不可强制清除。重新 Acquire 缓存命中建立新的 lease。记录 LastAccessTick 使用单调时间源，测试可注入。
+2.1 默认策略：Ready + 零 lease + 零 waiter 时立即请求 ProviderResult 释放（FakeProvider 可计数验证）；Loading 无等待者时等结束后回收；不伪称已释放 Unity 原生内存。2.4 使用第 13 节的 IEvictionPolicy：零引用 entry 进入闲置缓存，按 TTL/LRU/衰减频率、重载成本、bundle 组边际收益与动态预算决策，非零引用不可强制清除。重新 Acquire 缓存命中建立新的 lease。记录 LastAccessTick 使用单调时间源，测试可注入。
 
 ShutdownAsync：拒绝新 Acquire，取消全部 pending waiters，保持 mailbox 驱动；等待所有后端操作终结并回收迟到结果；上游业务必须先释放所有租约，再回收缓存和关闭 provider。若 active leases 未清零，报告持有者诊断并保持服务可 Release/继续清理，不强制卸载；等待永久不完成的 provider 属于超时诊断/未完成关闭，不伪造 Stopped，不强制销毁。Shutdown 的状态与任务幂等由服务实现，BootstrapSession 应观察关闭失败；清理失败隔离并报告。
 
@@ -679,3 +682,188 @@ allowSceneActivation=false 会让进度停在 0.9、isDone=false，且可能阻�
 前置：1.1/2.1/2.2 工程及测试验收。新增 Framework/Resources/Scheduling 下 DemandRegistry、DemandGroup、DemandGraph、ResourceScheduler、WorkItem、ReadySelector、AdmissionPolicy、StageBudget、FrameWorkQueue、LoadDiagnostics、BackgroundLoadingPolicy；Contracts 新增兼容原接口的 options/group 抽象；在 BundleManager/AssetBundleProvider 的 primitive 提交点接入（不在整个 Acquire 上加 semaphore）；Hotfix 增加 PreloadScope/SceneLoadCoordinator（只用内置测试场景）。测试用 fake clock/provider 手动 completion，先验收调级、计数、异常、饥饿、取消与关闭，再 PlayMode/真机比较不同 cap、压缩、集成等级。实现必须维护 2.1/2.2 所有权和销毁屏障。未实现下载、独立原生解压控制、硬抢占、动态预算完整模型，不提前接入第三方框架。
 
 状态：阶段 2.3 设计稿；用户选择 D；具体 P0–P3、cap、后台预留、drain、主线程扫描和 LZ4 本地测试为提出的初始工程决策，待评审及实测调整。当前未发现 ProjectSettings/ProjectVersion.txt，不声称 Unity 已编译/运行。下一阶段 2.4 重点：Bundle 级释放收益、缓存淘汰、场景切换峰值、内存准入和压力应对。
+
+## 13. 动态内存预算、缓存与场景事务（阶段 2.4）
+
+### 13.1 ADR-0005 与设计目标
+
+用户选择 D，计算清理缓存和空闲实例后 750 MiB，再加载新资源与临时内存 500 MiB，总峰值 1250 MiB，大于 1200 MiB，正确。若额外留 100 MiB 安全余量（仅教学假设），有效上限 1100 MiB，还需至少 150 MiB 确认收益。不能假设逻辑缓存 100 MiB 就是实际可回收 100 MiB；其他资产/依赖 pin、池、结构保护、分配器保留都会影响。主动 Unload 不能绕过所有权。公共资源 TTL 降低短期抖动，但不保证连续持有；必须在旧 scope 释放前建立独立 TransitionScope lease。用户提出加载失败通知服务端正确，但本地取消/清理不可等待服务端回包；服务端决定权威位置，客户端独立清理无效资源，然后根据确认状态恢复。设计采用 D + 上述修正。
+
+目标：有界缓存、低重载频率、在安全所有权内尽可能释放物理内存、切场可行性预测及失败补偿；非目标：保证无 OOM、用单一 Unity 计数推断 OS kill 阈值、完整正式服务器或通用 Scene AssetBundle 后端（仍为内置测试场景 + mock authority）。
+
+### 13.2 ResourceCache 状态及淘汰策略
+
+ResourceCache 不是第二份资产账本，而是 ResourceService 中零租约 Ready entry 的闲置索引。继续由 ResourceEntry/ProviderResult 持有 asset 和 BundleLease；CacheEntry 只持 entry identity/元数据，不复制 provider ownership。Active/IdleCached 是 Ready 的逻辑子状态，不能将闲置缓存算作业务 lease。仅 Ready && LeaseCount=0 && PendingWaiterCount=0 && 无底层 operation && 无其他保护 才入索引。最后一次 Release 记录 IdleSince，计算 IdleDeadline；每次成功 Acquire 从索引摘除并授予独立 lease，更新 LastAccess、衰减频率；当再次 idle，重新计 TTL。使用单调时钟，不受系统时间/Time.timeScale 影响。Evicting 先提交状态并移出索引，再释放 provider token；同帧新 Acquire 必须重验 entry identity/state，不能对已卸载 entry 发 lease。释放后 BundleManager 仍按第 7 节退役条件处理。关闭时禁用缓存，所有 idle entry 进入回收；active 继续等待合法 owner 释放。
+
+LRU（Least Recently Used）优先淘汰最久未使用；LFU（Least Frequently Used）优先淘汰最低访问频率，但历史热点会长时间滞留，故采用衰减频率；TTL（Time To Live）在此定义为 idle retention duration，不是资产版本有效期，过期仅触发候选检查，不影响活跃 lease。压力模式允许提前淘汰未过期缓存；不允许过期强卸载正在使用资源。缓存 hit 以成功获取计数，而非每帧读取 Asset；一次业务重复获取可能扭曲频率，调试中记录 owner 与场景。第一版按 category 配置 idle TTL（教学初值：临时 UI 10s、常用 UI 60s、上一场景 30s），公共跨场景资源用 lease 而非超长 TTL；参数按设备与实际复用间隔调整。对刚加载的预测资产可配置低保留价值；过期扫描用分帧时间/数量预算、版本标记避免旧定时项误淘汰，初版使用 List/Dictionary 扫描，后续 profiling 再改 LRU 链表/最小堆。
+
+参考 C#（纯算法，不持有 Unity object，时钟由调用方注入）：
+
+```csharp
+internal sealed class CacheStats
+{
+    public double LastAccess;
+    public double IdleSince;
+    public double IdleTtl;
+    private double _heat;
+    private double _heatAt;
+
+    public double Heat(double now, double halfLife)
+    {
+        if (halfLife <= 0) throw new System.ArgumentOutOfRangeException(nameof(halfLife));
+        return _heat * System.Math.Pow(0.5, System.Math.Max(0, now - _heatAt) / halfLife);
+    }
+    public void OnAcquire(double now, double halfLife)
+    {
+        _heat = Heat(now, halfLife) + 1;
+        _heatAt = LastAccess = now;
+    }
+    public bool Expired(double now) => now - IdleSince >= IdleTtl;
+}
+```
+
+RetentionCost（保留价值/淘汰代价）示例为非负归一化组合：1 + 2*recency + 2*decayedHeat + reloadCost + predictedReuse。所有指标归一化到 [0,1]，recency=exp(-idleAge/window)，reloadCost 用实测重新加载耗时归一化，predictedReuse 由业务场景提示估算。分数越高越不应淘汰；TTL 过期、过时预测等可作为分层优先规则/折扣，但任何分数不覆盖安全约束。初始权重是启发式，需实测，不按毫秒+MiB 直接相加。正常模式可按 TTL 清理 metadata，即使即时物理收益为零；压力模式按组的 marginal reclaim / retention cost 排序，并受主线程卸载预算限制。缓存大小同时记录逻辑 asset 估算与实际可回收组估算，不将两者相加。
+
+### 13.3 Bundle 粒度边际回收收益
+
+假设 Town.bundle 持有活跃主城资产，另有 idle 副本资源 100 MiB 同包。删除该 AssetEntry 只放弃它的一份 BundleReservation；Town.bundle 仍有活跃 owner，按本项目 Unload(true) 策略整包不可退役，预估可确认的整包收益为 0 MiB。即使逻辑资产引用减少，也不能保证 OS/Unity 物理内存下降；不为该资源主动 Unload(true)，Unload(false) 不是解决办法。Resources.UnloadUnusedAssets 属于单独的全局回收实验，必须保证真实使用对象可被 Unity 追踪；不依赖栈局部变量保活，不每次 Release 调用，不保证收益或帧耗时。
+
+另例：A/B 两个 idle entry 均持有 Dungeon.bundle，同一 bundle 的已加载对象与独占结构估计 80 MiB；公共 Texture.bundle 30 MiB 仍由主城持有。单淘汰 A 或 B 的整包收益均为 0；同时淘汰 A+B 释放 Dungeon.bundle 后预计 80 MiB，不含仍被 pin 的 30 MiB。不能将 A/B 各自的估算或共同依赖重复累加。若外部活跃 owner、原生操作、quarantine 仍保护该包，则组收益归零或只计算其独立可退役子集。
+
+EvictionPlanner 输入 ResourceService、BundleManager、PrefabPool 的同主线程快照（entryId, ownership token id, owner kind, closure, operation state, reverse dependencies, estimated resident units, epoch），只读模拟，不直接修改真实引用计数。第一版候选组：按 root bundle 聚合所有 eligible idle AssetEntry；额外生成可选的共享依赖 blocker 组（有限深度/组大小，只有全部 blocker owner 均可安全释放时才列入），以及 pool idle trim 批次。对每组复制计数或用增量覆盖模拟释放 token，在完整去重闭包逐个减计数，逆拓扑固定点推导可退役 Bundle 集合（包含无在用/卸载中的反向依赖和 quarantine 保护条件）。对于同组共享纹理、内存单位只算一次；在累计 plan 上计算边际差集，避免多个组重复声称同一收益。pool 只计算独占实例内存，若完全关闭且场景等 owner 都可释放，再模拟 bundle 额外收益；pending destroy 不视作已确认释放。估算资产对象、bundle overhead、运行时实例应使用不重叠的内存单元，不能使用压缩文件字节作为常驻内存。无可靠测量的收益以 0 或保守置信下界计入，不虚构精确数值。
+
+排序示例：score = marginalEstimatedReclaimMiB / (1 + sum(normalizedRetentionCost) + normalizedRetireCost)。选择 score 最大者，累计模拟后重新评估其它候选；不足时扩展候选或报告不能满足，不承诺贪心全局最优。执行时校验 snapshot epoch 及每个 entryId、eligibility；任一变更使计划过期则重算；不持锁 await。原子提交该组的逻辑 eviction intent 后再排退役队列；若后续又有 Acquire 导致 Ready bundle 被 re-pin，剩余收益重新评估。真实回收后重新采样再做 admission，预测值不能当作已经释放的额度。异常回收沿用 2.2 quarantine，保护闭包。限额内逐批执行，预测超时/零收益时升级策略，不无限清理。
+
+### 13.4 MemoryBudget 采样、估算与预留
+
+统一单位 bytes (long)，展示 MiB=bytes/1048576。单一进程预算口径须在设备上确认；Unity used/allocated、reserved、OS RSS/PSS/phys footprint、GPU/graphics driver 数据含义不同且可能重叠，禁止盲目相加。开发版 Profiler.GetTotalAllocatedMemoryLong、GetTotalReservedMemoryLong、GetTotalUnusedReservedMemoryLong 用于 Unity allocator 诊断；不能单独代表 OS 压力。Memory Profiler snapshot 对比用于归因和离线校准，不在每帧拍快照；Android PSS 或 RSS、iOS phys footprint 等通过经验证的可选 native adapter 采样，按平台独立阈值，不假设 Editor 等于手机。SystemInfo.systemMemorySize 仅为设备分级参考，不是应用可用额度。采样使用单调时间、有效性/年龄标记，调度器在 stale/invalid 时停止 speculative 并保守准入或拒绝；低内存信号通过 Application.lowMemory 转为主线程 pressure event，订阅在 Bootstrap 生命周期注册/注销。OS 可能无预警终止应用；事件不能替代主动预算。
+
+Memory profile：基础常驻、已加载 bundle/asset 增量、实例独占、场景新增、同时存活的临时 IO/解压/上传/集成缓冲、渲染/其他系统预留、误差安全余量。每设备/压缩/资源类型统计峰值与重载成本；共享依赖按 canonical key 去重。计划按阶段计算 Peak(t)=resident(t)+尚未计入 resident 的未来增量(t)+tempOverlap(t)，取 max；简单首版使用保守全阶段重叠上界，而非把所有已完成的临时分配永久累计。用于具体切场的 350 MiB 常驻增量已排除 150 MiB 共享资源，不能二次计算。安全准入公式：AccountedResident + OutstandingIncrementalEnvelope + NewIncrementalPeak + SafetyMargin <= BudgetLimit。所有项非负、互斥口径、同一 ledger snapshot。
+
+预留实现：每个可行场景 plan 在主线程一次性占预算 envelope，包含自身关键闭包完整剩余加载与恢复/安全清理所需空间；child primitive work 仅在该 envelope 内分配 sub-budget，不重复向全局 Reserve。与其它 plan 共享 work 以唯一 operationId 绑定实际内存预留，不能简单扣减两个独立 envelope 的共享预测而漏算；2.4 首版单场景事务、暂停 speculative，其他普通请求保守独立预算，已确认共享只在一个 ledger owner 中记账。可先用保守重复预留（降低并发）但不得双重兑现同一额度。已有 reservation 后即使预算缩小也不强制终止原生任务，停止新提交并保留 drain 余量；若资源仍无法安全完成，标记预算失败/触发降级，绝不无限等待等待自身持有资源被回收。
+
+两种账本口径不可混用：第一版用 verified baseline snapshot + 之后未包含的已提交工作完整峰值 envelope，直到 operation 结束并在采样边界确认结果/释放、原子重基线；可保守 overestimate（采样已包含部分分配时暂不扣 envelope），不能提前少计。完成、失败、取消的临时分配必须等待真实 operation terminal 和必要清理；未采样确认的新增常驻仍记账。测量口径不能逐帧直接替换 baseline 再无条件减预留。后续可细化 resident transfer/remaining envelope，必须有可证明不重叠的 accounting。回收结果区分 logical evicted bytes、estimated reclaimable bytes、retired native handles 与 observed memory delta；只有按预算选定的实际/保守账本确认余量才开放下一批加载。若 allocator 保留内存能复用，需要设备验证后独立建模，而非承诺 RSS 必降。
+
+纯 C# 准入核心（使用已协调的同口径账本；非完整采样/预留实现）：
+
+```csharp
+internal static class MemoryAdmission
+{
+    public static bool CanReserve(long limit, long resident,
+        long outstanding, long additionalPeak, long safety)
+    {
+        if (limit < 0 || resident < 0 || outstanding < 0 ||
+            additionalPeak < 0 || safety < 0)
+            throw new System.ArgumentOutOfRangeException();
+        // 用减法避免 long 加法溢出。
+        long left = limit;
+        foreach (long value in new[] { safety, resident, outstanding, additionalPeak })
+        {
+            if (value > left) return false;
+            left -= value;
+        }
+        return true;
+    }
+}
+```
+
+生产 hot path 改为无临时数组的逐项判断；TryReserve 必须在同主线程一次事务中再次校验并登记 reservation ID、实际 work owner、amount；Dispose/terminal exactly once，不以 Task cancellation 归还运行中的额度。
+
+### 13.5 动态压力与回收流程
+
+按 device profile 配置预算、high/low watermark、安全余量。例：B=1200 MiB，Safety=100，effective admission=1100；可用 Normal->Pressure 阈值 1000、恢复阈值 900（仅测试假设）；滞回、冷却和最小驻留期避免每帧反复启停。hard admission 使用 predicted peak，不以当前 pressure state 代替。LowMemory 立即进入 Critical，不等待采样阈值；退出 Critical 需有效采样、持续回落及冷却（不保证系统安全）。Normal: TTL + 软缓存上限；Pressure: 禁止新 P3 speculative、缩减新提交并发、淘汰可回收组、裁剪 idle pool；Critical: 解除可释放 scope、降低纹理/特效/渲染预算由对应模块执行、必要时进入轻量过渡场景/拒绝新切场；仍不释放活跃 lease/未确认 Destroy。已提交 operation 保持 drain，任务 admission 保证清理预算；避免强制 GC.Collect 或 UnloadUnusedAssets 每帧执行。内存、卸载 CPU、Destroy 都共享帧预算，加载界面可以配置不同的时间预算，但单次原生卸载不能被 Stopwatch 抢占。
+
+### 13.6 场景切换事务与共享资源桥接
+
+两种模式：Overlap（新旧重叠，失败可保留原场景）与 LowMemory（先将旧业务冻结、保存可恢复状态、卸载旧场景再加载新场景）。选择依据计划峰值及确认回收收益，不由固定设备型号决定。题目 1000+350+150=1500；理想缓存+pool 回收 250 后 1250；再释放主城独占 300 后 950；加 100 margin 后 1050 <=1200，但仍需验证切换期间的各阶段峰值与恢复可行性；若共享 Bundle 阻塞收益，重新计算，不能仅依据逻辑场景大小。
+
+TransitionScope 在旧场景仍有 lease 时，对明确的公共 asset key 先 Acquire 新的独立 lease（或原子所有权转移且旧 owner 不再使用）。前者保证任意时刻至少一份保护，允许旧 scene scope 独立释放。新场景 scope Adopt 时转移同一 lease（不复制 Dispose 权限），若失败继续由 transition scope 持有。例：旧场景 LeaseCount=1 -> transition acquire=2 -> 旧 scope dispose=1 -> 新 scope adopt=1。若新场景需独立 acquire，可 1->2->1。TTL 只保护闲置缓存，压力/时间可能让其提前回收，不可用于必要共享资源正确性。仅 pin 明确的交集/恢复所需资源；动态角色资源仍按 InstanceRegistry、池、作用域保护。公共 bundle 只通过仍存活 token 持有，不额外重复计算相同依赖。
+
+事务是 Saga/补偿事务，不是数据库 ACID：Unity Destroy/UnloadScene 和网络消息不可原子回滚；低内存模式释放旧场景后只能根据权威状态重建。TransitionId、client generation、server epoch/revision（以及 server ticket/expiry）隔离迟到消息，单应用级 coordinator 同时允许一个切换；所有 Unity 主线程、关闭期间继续驱动 scheduler/registry。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Preparing
+    Preparing --> Reclaiming
+    Reclaiming --> Loading
+    Loading --> LocalReady
+    LocalReady --> AwaitCommit
+    AwaitCommit --> Committed
+    Committed --> RetiringOld
+    RetiringOld --> Completed
+    Preparing --> Aborting
+    Reclaiming --> Aborting
+    Loading --> Aborting
+    LocalReady --> Aborting
+    AwaitCommit --> Reconciling
+    Reconciling --> Committed
+    Reconciling --> Aborting
+    Aborting --> Recovering
+    Recovering --> Completed
+    Recovering --> SafeLobby
+```
+
+Prepare：向 mock server 请求 PrepareEnter(TransitionId, target)，得到 ticket/revision；仅保留进入资格，服务器不在客户端准备失败前默认提交位置。冻结输入、保存可恢复状态（角色/镜头/UI 必要数据，非整个 Unity 场景快照），建立 TransitionScope、预留恢复路径、做预算；必要时先释放可回收缓存并等待实际退役/采样；选择 overlap 或低内存。LowMemory 先进入持久 Loading/SafeLobby 场景，按 2.2 关闭旧 scope/池、卸载旧场景并确认销毁，仍保留公共 lease。保留旧场景并行模式也需要严格验证双场景内存及 gameplay side effects。
+
+Load：建立 TargetScope 和 DemandGroup、按 2.3 关键资源准入并加载，实例化、碰撞、HUD 等必须就绪，默认 allowSceneActivation=true（不阻塞 native operation queue），新场景激活前后保持业务输入关闭，避免 Awake 产生未授权业务。SceneLease 本期用内置 additive 测试场景的 handle，独立记录 native load 的真实完成；若未来 bundle 场景 provider 需额外 SceneLease pin 至卸载真实终态，本期不宣称实现。保存每次副作用到事务账本（已开始 scene operation、已创建实例、已取得 lease、已发送请求），不能依赖只记录成功结果而遗漏迟到操作。
+
+Commit：ClientReady(ticket, transitionId) 可重发；server 根据 ticket / revision 原子且幂等决定目标位置、返回 committed/aborted 和权威 scene revision。只有 LocalReady 且确认 server committed 且 revision 匹配，才转移必要 scope/lease、绑定权威状态、开启玩家交互；本地提交幂等。Overlap 在提交后清理旧场景。若提交前失败，先 invalidate generation、取消本地 waiters、关闭 target input，立即开始本地清理（不等待服务端回复）；并行发送 Abort/LoadFailed；已启动 native operation 继续 drain，迟到 scene 若加载成功仍登记并卸载，实例销毁确认后释放 scope，回收无用资源。通信失败不阻塞安全清理，但权威状态未知不能解冻旧场景。Abort 重复请求按 transitionId 幂等，服务器若已 committed 不可盲目回滚，返回 committed 状态；超时重连后 QueryTransition/authoritative snapshot，以权威 revision 为准。AwaitCommit 网络超时属于 uncertain，不等于拒绝；保持输入冻结，保留安全 scope 或进入安全场景，根据确认结果继续目标/重建目标，或按服务端允许的补偿流程回城。不要凭客户端超时就擅自切回主城并发送主城业务。提交后本地失败按新的恢复事务由服务端决定继续副本/返回主城/重登；不是旧事务 Abort。
+
+Recovery：如果旧场景仍完整且 server 权威位置仍为旧场景，恢复输入；否则先清理目标资源并确认释放，重新预算主城/权威目标所需内存，然后加载并恢复状态；如果恢复加载失败或服务端不可达，停留轻量 SafeLobby/加载错误页并提供重连/重试，不无限自动重试，不伪报 Ready。公共租约可以跨失败恢复路径保留直至新有效 scope 接管，若无恢复需求则释放。安全场景/网络控制面最小资源预算预先保留。不可预先销毁 recovery 所需的唯一资源后又假设能无成本恢复。
+
+```csharp
+// Hotfix 层流程骨架；各方法均须实现上述账本、幂等、取消和真实 drain。
+async Task EnterAsync(TransitionContext tx, CancellationToken token)
+{
+    try
+    {
+        await PrepareAsync(tx, token);
+        await PinSharedAndReserveAsync(tx, token);
+        await ReclaimOrLeaveOldAsync(tx, token);
+        await LoadTargetAndInitializeAsync(tx, token);
+        tx.AssertCurrentAndReady(token);
+        // 发送前登记 commit-uncertain，避免发送成功但 await 抛错时误判。
+        tx.MarkCommitAttempted();
+        await CommitAndConfirmAsync(tx, token);
+        // 获得权威 commit 之后不能因普通取消走旧场景回滚。
+        PublishCommittedTarget(tx);
+        await RetireOldAsync(tx);
+    }
+    catch (Exception ex)
+    {
+        // 恢复使用独立 cleanup/recovery token，不用已经取消的业务 token。
+        // CommitAttempted 后必须查询权威结果；清理不依赖网络成功。
+        await ReconcileAndRecoverAsync(tx, ex);
+    }
+}
+```
+
+上述是规格骨架，不是直接可编译的完整 coordinator。ReconcileAndRecover 必须保留初始异常、清理异常与 authority 状态；若仍未知，进入 SafeLobby/Reconciling，不返回普通成功；关闭/退出不再发布业务但保持清理/重新连接恢复记录。禁止用 finally 无条件销毁已 committed target 或释放已转移 lease。网络模块本期以 mock + 可控延迟/丢包/重复消息实现，不接真实服务器。
+
+### 13.7 Unity API 与真机诊断
+
+官方参考 Unity 2022.3：[AssetBundle.Unload](https://docs.unity3d.com/2022.3/Documentation/ScriptReference/AssetBundle.Unload.html)、[Resources.UnloadUnusedAssets](https://docs.unity3d.com/2022.3/Documentation/ScriptReference/Resources.UnloadUnusedAssets.html)、[Application.lowMemory](https://docs.unity3d.com/2022.3/Documentation/ScriptReference/Application-lowMemory.html)、[Memory Profiler 模块](https://docs.unity3d.com/cn/2022.3/Manual/ProfilerMemory.html)、[GetTotalReservedMemoryLong](https://docs.unity3d.com/cn/2022.3/ScriptReference/Profiling.Profiler.GetTotalReservedMemoryLong.html)。记录测试设备、版本、压缩、采样口径、运行阶段、CPU/GPU/内存曲线；用 Unity Profiler 时间线标注 Acquire/Retire/Destroy/SceneUnload；对比同一设备同一 workload 的峰值、TTI、cache hit、reload 次数、回收时延、实际释放量、P95/P99 帧、失败恢复成功率。内存下降后可能仍有 reserved allocator，不能称之为泄漏或立即释放 OS 内存；多次切场看稳定平台与持有者增长。不要在非验证场景将整个进程低内存强制到系统 OOM。
+
+### 13.8 Codex 实现任务与验收（2.4）
+
+前置 1.1/2.1/2.2/2.3 实现验收。新增 Framework/Resources/Cache 下 ResourceCache, CacheStats, IEvictionPolicy, EvictionPlanner, ReclaimPlan；Framework/Resources/Memory 下 MemoryBudget, MemoryReservation, IMemorySampler, DeviceBudgetProfile, MemoryPressureController；在 BundleManager 提供只读 token/graph snapshot 与安全退役报告，在 PrefabPool 提供 trim/确认统计；Scheduler 接入统一 admission 与压力配置。Hotfix/SceneTransition 下 SceneTransitionTransaction, TransitionScope, SceneLoadCoordinator, mock ISceneAuthority, SafeLobby 恢复流程；实际内置测试场景 Town/Dungeon/Loading。所有模块沿用主线程、代号、lease、registry、closure、quarantine 约束。用 fake clock、fake sampler、fake provider、mock authority 注入异常；再运行 Unity 2022.3.51f1c1 EditMode/PlayMode 与设备测试。若版本不可用报告阻塞，未执行标 Not Run。
+
+| 测试 | 预期 |
+|---|---|
+| 750+350+150 | 1250 超预算；含 100 安全余量需额外 150 确认收益 |
+| LRU / LFU decay / TTL / 时间缩放 | 可预测排序；热度衰减；活跃 lease 不因过期释放 |
+| 两个 idle asset 同 bundle，单个淘汰 | 单项 0 整包收益，组合可退役；共享依赖仍 pin |
+| 旧副本 idle asset 与活跃主城同 bundle | 不能计入 100 MiB 收益；不能强制 Unload |
+| eviction plan 后新 Acquire/epoch 改变 | 重新校验/重算，无过期计划破坏持有 |
+| pool trim 与 Destroy 延迟 | 实际销毁确认前不兑现收益 |
+| 并发 reservation 与共享 work | 不超发预算；不重复兑现；terminal/rebase 保守一致 |
+| 低内存/预算缩小、原生任务仍运行 | 停新 speculative，保留 drain 与 pin；无强制中止 |
+| Overlap/LowMemory 两种切场 | 各阶段峰值通过；不依赖逻辑释放推断物理内存 |
+| 公共资源桥接 + TTL 到期 | 公共 lease 始终有效；不重复加载 |
+| 副本加载失败、旧场景已卸载 | 本地独立清理目标；权威确认后重新预算并恢复 |
+| 服务器 Abort ACK 丢失、Commit ACK 丢失 | 查询权威状态；不误回城、不重复提交 |
+| 迟到场景完成、连续切场、取消 | 旧 generation 不提交；实际完成后卸载并回收 |
+| 恢复失败/网络不可达 | SafeLobby 保持输入关闭，诊断可观测 |
+| 100 次 Town/Dungeon 往返（实验目标） | 检查 lease/token 账本归零或符合常驻清单、实际峰值和内存稳定性；记录任何持续增长 |
+
+阶段 2 设计出口：v0.4 全部子阶段设计已覆盖；实现、编译、运行、真机预算仍待验证。用户选择 D；组回收启发式、衰减频率、保守 envelope、双模式场景切换及 mock 权威提交协议是本次新增提案，不代表最终参数/正式网络协议。当前未发现 ProjectSettings/ProjectVersion.txt，禁止标记 Implemented/Verified。下一步优先完成工程实现与验收，再进入阶段 3 热更新和资源版本一致性。
